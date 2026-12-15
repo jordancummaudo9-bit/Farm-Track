@@ -405,7 +405,8 @@
   </div>
 
   <div id="planJobsView">
-    <div class="section-label">Create planned job</div>
+    <div class="section-label" id="planFormTitle">Create planned job</div>
+    <div id="planEditBanner" style="display:none;background:#FFF3CD;border:1px solid #E8D48A;border-radius:4px;padding:10px 12px;margin-bottom:12px;font-size:0.78rem;line-height:1.5;"></div>
     <div class="form-row">
       <div class="field"><label>Job type</label>
         <select id="pl-type">
@@ -469,7 +470,7 @@
     <div class="form-row">
       <div class="field" style="grid-column:1/-1;"><label>Notes / instructions</label><textarea id="pl-notes" placeholder="Timing, conditions needed, any other instructions..."></textarea></div>
     </div>
-    <div class="btn-row"><button class="btn btn-primary" onclick="savePlan()">Save planned job</button></div>
+    <div class="btn-row"><button class="btn btn-primary" id="planSaveBtn" onclick="savePlan()">Save planned job</button><button class="btn btn-ghost" id="planCancelBtn" onclick="cancelPlanEdit()" style="display:none;">Cancel edit</button></div>
 
     <div class="section-label" style="margin-top:24px;">
       Pending jobs
@@ -1226,6 +1227,7 @@ async function pullFromCloud() {
       await pullSeasonNotes();
     }
     setSyncStatus(keepLocal || merged.needsPush ? 'syncing' : 'ok');
+    window._lastPullAt = Date.now();
     renderHome(); renderLog(); renderStock(); renderPaddocks(); renderPlans(); renderTankMixSelects(); updateStats();
   } catch(err) {
     console.warn('Cloud pull failed (offline?):', err.message);
@@ -1403,7 +1405,7 @@ async function pushAllOnce() {
       retrySyncLater();
     } else {
       // Everything reached the cloud — unless something new was saved meanwhile
-      if (_saveCount === saveCountAtStart) localStorage.removeItem('farm_unsynced');
+      if (_saveCount === saveCountAtStart) { localStorage.removeItem('farm_unsynced'); localStorage.removeItem('farm_changed_keys'); }
       setSyncStatus('ok');
     }
   } catch(err) {
@@ -1421,11 +1423,24 @@ document.addEventListener('visibilitychange', () => {
     clearTimeout(_syncTimer);
     pushAll();
   }
+  // Coming back to the app: fetch what others have changed since, so this
+  // device doesn't later save an out-of-date copy over theirs. Only when
+  // everything here has already been sent, and not more than once a minute.
+  if (document.visibilityState === 'visible' && _auth && !_pushRunning &&
+      localStorage.getItem('farm_unsynced') !== '1' &&
+      Date.now() - (window._lastPullAt || 0) > 60000) {
+    _localChangedSinceLoad = false;
+    pullFromCloud();
+  }
 });
 
 async function pushOptionalTable(table, arr) {
   try {
     if (!arr) arr = load(table);
+    // Nothing of this kind on this device: only clear the cloud copy if the
+    // list was emptied here (last item deleted), never just because this
+    // device hasn't downloaded it yet.
+    if (!arr.length && !changedKeys().has(table)) return;
     await replaceTable(table, arr);
   } catch(err) {
     // Only swallow the specific "table doesn't exist" case (Postgres error 42P01,
@@ -1441,6 +1456,12 @@ async function pushOptionalTable(table, arr) {
 
 // ── Local storage ─────────────────────────────────────────────────
 const load = k => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch(e){ return []; } };
+// Which lists were changed on this device and not yet sent. Used so that
+// emptying a list (deleting the last tank mix, say) still reaches the cloud,
+// while a device that simply hasn't downloaded a list never wipes it.
+function changedKeys() { try { return new Set(JSON.parse(localStorage.getItem('farm_changed_keys') || '[]')); } catch (e) { return new Set(); } }
+function markChanged(key) { const s = changedKeys(); s.add(key); localStorage.setItem('farm_changed_keys', JSON.stringify([...s])); }
+
 // If the phone's storage for the app ever fills up, say so loudly instead of
 // silently failing to save.
 let _storageWarned = false;
@@ -1462,6 +1483,7 @@ function saveAndSync(key, data) {
     _localChangedSinceLoad = true;
     _saveCount++;
     localStorage.setItem('farm_unsynced', '1');
+    markChanged(key);
   }
   save(key, data);
   scheduleSync();
@@ -3503,17 +3525,64 @@ function savePlan() {
     document.getElementById('pl-rate').value = '';
   }
 
-  plans.push({ id: Date.now(), type, priority, paddock, block, date, products: [...planProducts], area, waterRate, notes, done: false, doneDate: null });
+  const editing = window._editingPlanId ? plans.find(p => p.id === window._editingPlanId) : null;
+  if (editing) {
+    // Edit in place: same job (id, done status) with the new details
+    Object.assign(editing, { type, priority, paddock, block, date, products: [...planProducts], area, waterRate, notes });
+  } else {
+    plans.push({ id: Date.now(), type, priority, paddock, block, date, products: [...planProducts], area, waterRate, notes, done: false, doneDate: null });
+  }
   saveAndSync('farm_plans', plans);
+  resetPlanForm();
+  renderPlans();
+  toast(editing ? 'Job updated ✓' : 'Job planned ✓');
+  updateStats();
+}
+
+function resetPlanForm() {
   planProducts = [];
   renderPlanProductsList();
-  ['pl-paddock','pl-area','pl-notes','pl-water-rate'].forEach(id => document.getElementById(id).value = '');
+  ['pl-paddock','pl-area','pl-notes','pl-water-rate','pl-chem','pl-rate'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('pl-block').innerHTML = '<option value="">Whole paddock</option>';
   document.getElementById('pl-priority').value = '2';
+  document.getElementById('pl-type').value = 'spray';
   document.getElementById('pl-date').value = today();
-  renderPlans();
-  toast('Job planned ✓');
-  updateStats();
+  window._editingPlanId = null;
+  document.getElementById('planFormTitle').textContent = 'Create planned job';
+  document.getElementById('planSaveBtn').textContent = 'Save planned job';
+  document.getElementById('planCancelBtn').style.display = 'none';
+  document.getElementById('planEditBanner').style.display = 'none';
+}
+function cancelPlanEdit() { resetPlanForm(); toast('Edit cancelled'); }
+
+// Loads a planned job into the form above to change it
+function editPlan(id) {
+  const p = plans.find(x => x.id === id);
+  if (!p) return;
+  resetPlanForm();
+  window._editingPlanId = id;
+  document.getElementById('pl-type').value = p.type || 'spray';
+  document.getElementById('pl-priority').value = String(p.priority || 2);
+  document.getElementById('pl-paddock').value = p.paddock || '';
+  updateBlockOptions('pl-paddock', 'pl-block');
+  if (p.block) {
+    const sel = document.getElementById('pl-block');
+    if (![...sel.options].some(o => o.value === p.block)) sel.insertAdjacentHTML('beforeend', `<option value="${esc(p.block)}">${esc(p.block)}</option>`);
+    sel.value = p.block;
+  }
+  document.getElementById('pl-date').value = p.date || '';
+  document.getElementById('pl-area').value = p.area || '';
+  document.getElementById('pl-water-rate').value = p.waterRate || '';
+  document.getElementById('pl-notes').value = p.notes || '';
+  planProducts = (p.products || []).map(x => ({ ...x }));
+  renderPlanProductsList();
+  document.getElementById('planFormTitle').textContent = 'Edit planned job';
+  document.getElementById('planSaveBtn').textContent = 'Save changes';
+  document.getElementById('planCancelBtn').style.display = '';
+  const banner = document.getElementById('planEditBanner');
+  banner.innerHTML = `<strong>Editing the job for ${esc(p.paddock)}${p.block ? ' — ' + esc(p.block) : ''}.</strong> Change what you need and tap Save changes, or Cancel edit.`;
+  banner.style.display = 'block';
+  document.getElementById('planFormTitle').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function tickPlan(id) {
@@ -3562,6 +3631,7 @@ function deletePlan(id) {
   const pl = plans.find(p => p.id === id);
   if (!pl || !confirm(`Remove the planned job for ${pl.paddock}${pl.block ? ' — ' + pl.block : ''}?`)) return;
   plans = plans.filter(p => p.id !== id);
+  if (window._editingPlanId === id) resetPlanForm();
   saveAndSync('farm_plans', plans);
   renderPlans();
   updateStats();
@@ -3635,7 +3705,10 @@ function renderPlans() {
       <div style="margin-top:10px;display:flex;align-items:center;gap:10px;">
         <button class="tick-btn ${p.done?'ticked':''}" onclick="tickPlan(${p.id})" title="${p.done?'Reopen':'Mark as done'}">✓</button>
         <span style="font-size:0.7rem;color:var(--mid);">${p.done?'Completed':'Mark as done'}</span>
-        <button class="export-btn" style="margin-left:auto;" onclick="deletePlan(${p.id})">Remove</button>
+        <div style="margin-left:auto;display:flex;flex-direction:column;gap:6px;align-items:stretch;">
+          ${p.done ? '' : `<button class="export-btn" onclick="editPlan(${p.id})">Edit</button>`}
+          <button class="export-btn" onclick="deletePlan(${p.id})">Remove</button>
+        </div>
       </div>
     </div>`;
   }
