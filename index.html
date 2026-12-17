@@ -902,6 +902,11 @@
      device's (mergeCloudEntries), so unsent entries are never lost.
    - Small tables are replaced new-rows-first (replaceTable): the cloud
      copy is never emptied before the new copy is safely in.
+   - A device only uploads the lists (everything but log entries) once it
+     has downloaded them at least once ("farm_cloud_loaded"). On that first
+     download, items it made meanwhile are added to the cloud copy
+     (withLocalExtras). An empty list never clears the cloud copy unless it
+     was emptied on this device (pushCoreTable / pushOptionalTable).
    - "farm_unsynced" in local storage stays set until a push fully works;
      pushes retry every minute, when signal returns, and when the app is
      closed or switched away from.
@@ -1186,6 +1191,8 @@ function mergeCloudEntries(rows) {
 }
 
 async function pullFromCloud() {
+  if (_pulling) return;
+  _pulling = true;
   setSyncStatus('syncing');
   try {
     const [e, s, p, pl] = await Promise.all([
@@ -1209,13 +1216,17 @@ async function pullFromCloud() {
 
     // Everything else: if this device has changes the cloud hasn't got yet,
     // keep this device's copy and send it up, rather than overwrite it.
-    const keepLocal = _localChangedSinceLoad || _hadUnsyncedAtStart;
+    // A device that has never downloaded the lists always takes the cloud
+    // copy (plus anything it made itself meanwhile — see withLocalExtras).
+    _firstLoad = !cloudLoaded();
+    _firstLoadAdded = false;
+    const keepLocal = !_firstLoad && (_localChangedSinceLoad || _hadUnsyncedAtStart);
     if (keepLocal) {
       scheduleSync();
     } else {
-      if (s  && s.length)  { stockItems = unpack(s);  save('farm_stock',    stockItems); }
-      if (p  && p.length)  { paddocks   = unpack(p);  save('farm_paddocks', paddocks); }
-      if (pl && pl.length) { plans      = unpack(pl); save('farm_plans',    plans); }
+      if (s  && s.length)  { stockItems = withLocalExtras(unpack(s),  stockItems); save('farm_stock',    stockItems); }
+      if (p  && p.length)  { paddocks   = withLocalExtras(unpack(p),  paddocks);   save('farm_paddocks', paddocks); }
+      if (pl && pl.length) { plans      = withLocalExtras(unpack(pl), plans);      save('farm_plans',    plans); }
       // Tables added after initial launch are pulled best-effort, since older
       // Supabase setups may not have run the matching CREATE TABLE script yet.
       // See SUPABASE TABLES note near the top of this file.
@@ -1225,14 +1236,33 @@ async function pullFromCloud() {
       await pullOptionalTable('farm_tank_mixes', v => { window.tankMixes = v; });
       await pullOptionalTable('farm_prices',    v => { window.prices = v; });
       await pullSeasonNotes();
+      // The lists are now on this device, so it may upload them from here on
+      localStorage.setItem('farm_cloud_loaded', '1');
+      if (_firstLoad && _firstLoadAdded) scheduleSync();
     }
-    setSyncStatus(keepLocal || merged.needsPush ? 'syncing' : 'ok');
+    _firstLoad = false;
+    setSyncStatus(keepLocal || merged.needsPush || _firstLoadAdded ? 'syncing' : 'ok');
     window._lastPullAt = Date.now();
     renderHome(); renderLog(); renderStock(); renderPaddocks(); renderPlans(); renderTankMixSelects(); updateStats();
   } catch(err) {
+    _firstLoad = false;
     console.warn('Cloud pull failed (offline?):', err.message);
     setSyncStatus('offline');
+  } finally {
+    _pulling = false;
   }
+}
+
+// On a device's first download: the cloud copy, plus any items this device
+// made before the download finished (ones the cloud doesn't have by id).
+var _firstLoad = false, _firstLoadAdded = false, _pulling = false;
+function withLocalExtras(cloudList, localList) {
+  if (!_firstLoad || !Array.isArray(localList) || !localList.length) return cloudList;
+  const ids = new Set(cloudList.map(c => c.id).filter(id => id != null).map(String));
+  const extras = localList.filter(l => l.id == null || !ids.has(String(l.id)))
+                          .map(l => { const { _cid, ...rest } = l; return rest; });
+  if (extras.length) _firstLoadAdded = true;
+  return extras.length ? [...cloudList, ...extras] : cloudList;
 }
 
 // True when a Supabase error just means "this table hasn't been created yet"
@@ -1251,7 +1281,11 @@ async function pullSeasonNotes() {
     const rows = await sbFetchAll(`farm_season_notes?user_id=eq.${USER_ID}`);
     if (rows && rows.length) {
       const obj = JSON.parse(rows[rows.length - 1].data);   // newest row
-      window.seasonNotes = isPlainObj(obj.notes) ? obj.notes : {};
+      const cloudNotes = isPlainObj(obj.notes) ? obj.notes : {};
+      const localNotes = _firstLoad ? getSeasonNotes() : {};
+      const extra = Object.keys(localNotes).filter(k => !(k in cloudNotes) && localNotes[k]);
+      if (extra.length) _firstLoadAdded = true;
+      window.seasonNotes = { ...cloudNotes, ...Object.fromEntries(extra.map(k => [k, localNotes[k]])) };
       save('farm_season_notes', window.seasonNotes);
     }
   } catch(err) {
@@ -1283,7 +1317,7 @@ async function pullOptionalTable(table, assign) {
   try {
     const rows = await sbFetchAll(`${table}?user_id=eq.${USER_ID}`);
     if (rows && rows.length) {
-      const unpacked = rows.map(r => ({ ...JSON.parse(r.data), _cid: r.id }));
+      const unpacked = withLocalExtras(rows.map(r => ({ ...JSON.parse(r.data), _cid: r.id })), load(table));
       assign(unpacked);
       save(table, unpacked);
     }
@@ -1385,11 +1419,21 @@ async function pushAllOnce() {
   setSyncStatus('syncing');
   const saveCountAtStart = _saveCount;
   try {
+    // Log entries are merged by id, so they're always safe to send
     await pushEntries();
+    // The lists are sent whole and replace the cloud copy, so a device that
+    // hasn't downloaded them yet must not send them: download first, then
+    // that download sends anything made here meanwhile.
+    if (!cloudLoaded()) {
+      setSyncStatus('syncing');
+      retrySyncLater();
+      pullFromCloud();
+      return;
+    }
     await Promise.all([
-      replaceTable('farm_stock',    stockItems),
-      replaceTable('farm_paddocks', paddocks),
-      replaceTable('farm_plans',    plans),
+      pushCoreTable('farm_stock',    stockItems),
+      pushCoreTable('farm_paddocks', paddocks),
+      pushCoreTable('farm_plans',    plans),
     ]);
     // Tables added after initial launch — same best-effort pattern as the pull side
     window._lastSyncError = null;
@@ -1433,6 +1477,13 @@ document.addEventListener('visibilitychange', () => {
     pullFromCloud();
   }
 });
+
+// Core lists get the same rule as the others: an empty list only clears the
+// cloud copy if it was emptied on this device.
+async function pushCoreTable(table, arr) {
+  if (!arr.length && !changedKeys().has(table)) return;
+  await replaceTable(table, arr);
+}
 
 async function pushOptionalTable(table, arr) {
   try {
@@ -1510,6 +1561,17 @@ window.orders = load('farm_orders');
 window.seasonNotes = getSeasonNotes();
 window.tankMixes = load('farm_tank_mixes');
 window.prices = load('farm_prices');
+
+// "farm_cloud_loaded" marks a device that has downloaded the farm's lists at
+// least once. Until then it must not upload stock, paddocks, plans etc, or a
+// new phone could save its empty or half-filled lists over the cloud copy.
+// One-off for devices that were already in use before this check existed:
+// if they hold farm lists, they have synced before.
+if (!localStorage.getItem('farm_cloud_loaded_checked')) {
+  if (stockItems.length || paddocks.length || plans.length) localStorage.setItem('farm_cloud_loaded', '1');
+  localStorage.setItem('farm_cloud_loaded_checked', '1');
+}
+function cloudLoaded() { return localStorage.getItem('farm_cloud_loaded') === '1'; }
 
 // ── Helpers ───────────────────────────────────────────────────────
 function today() { return new Date().toISOString().split('T')[0]; }
