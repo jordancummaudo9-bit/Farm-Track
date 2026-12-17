@@ -900,13 +900,17 @@
      unique per user). A push only uploads new/changed entries and deletes
      removed ones (pushEntries). On load the cloud log is MERGED with this
      device's (mergeCloudEntries), so unsent entries are never lost.
-   - Small tables are replaced new-rows-first (replaceTable): the cloud
-     copy is never emptied before the new copy is safely in.
-   - A device only uploads the lists (everything but log entries) once it
-     has downloaded them at least once ("farm_cloud_loaded"). On that first
-     download, items it made meanwhile are added to the cloud copy
-     (withLocalExtras). An empty list never clears the cloud copy unless it
-     was emptied on this device (pushCoreTable / pushOptionalTable).
+   - The lists (see LISTS: stock, paddocks, plans, varieties, blocks,
+     orders, tank mixes, prices) also sync one row per item, keyed by
+     `rid` = item id, or "n:" + lower-case name for paddocks (listRid).
+     Pulls merge item by item (mergeList), pushes send only changed items
+     and delete removed ones (pushList), so two people changing different
+     items never overwrite each other. "farm_synced_<table>" holds what the
+     cloud last had. Rows without a rid come from an older app version and
+     are rewritten on the next push.
+   - Season notes are still one row, replaced new-row-first (replaceTable).
+   - A device only uploads the lists once it has downloaded them at least
+     once ("farm_cloud_loaded" + a farm_synced_<table> for each list).
    - "farm_unsynced" in local storage stays set until a push fully works;
      pushes retry every minute, when signal returns, and when the app is
      closed or switched away from.
@@ -921,19 +925,19 @@
  "Core" tables were part of the original build and are required —
  pullFromCloud()/pushAll() will report a sync error if they're missing.
 
- "Best-effort" tables were added later. They sync through
- pullOptionalTable()/pushOptionalTable(), which fail silently if the
- Supabase table doesn't exist yet (e.g. someone hasn't run the matching
- SQL script). The app keeps working from local storage either way.
+ "Best-effort" tables were added later (core: false in LISTS). They
+ fail silently if the Supabase table doesn't exist yet (e.g. someone
+ hasn't run the matching SQL script). The app keeps working from local
+ storage either way.
 
  ADDING A NEW DATA TYPE — checklist:
    1. Add `window.thing = load('farm_thing');` to the init block below
    2. Use `saveAndSync('farm_thing', window.thing)` whenever it changes
-   3. Add it to pullOptionalTable/pushOptionalTable calls in
-      pullFromCloud() and pushAll()
+   3. Add it to LISTS (near pullList/pushList). Give every item an `id`.
    4. Add it to exportBackup()/restoreBackup() so backups stay complete
-   5. Write a CREATE TABLE script for it (copy supabase-add-blocks-
-      orders.sql as a template) and tell the person to run it once
+   5. Create its Supabase table: id bigserial, user_id text, rid text,
+      data jsonb, date date, a unique index on (user_id, rid), RLS on
+      with the "members only" policy (public.is_farm_member()).
 
  You do NOT need a fresh `if (!window.thing) window.thing = load(...)`
  guard in every function that touches it — it's already loaded once
@@ -1195,13 +1199,7 @@ async function pullFromCloud() {
   _pulling = true;
   setSyncStatus('syncing');
   try {
-    const [e, s, p, pl] = await Promise.all([
-      sbFetchAll(`farm_entries?user_id=eq.${USER_ID}`),
-      sbFetchAll(`farm_stock?user_id=eq.${USER_ID}`),
-      sbFetchAll(`farm_paddocks?user_id=eq.${USER_ID}`),
-      sbFetchAll(`farm_plans?user_id=eq.${USER_ID}`),
-    ]);
-    const unpack = arr => (arr || []).map(r => ({ ...JSON.parse(r.data), _cid: r.id }));
+    const e = await sbFetchAll(`farm_entries?user_id=eq.${USER_ID}`);
 
     // Log entries are MERGED, never just overwritten: anything saved on this
     // device that hasn't reached the cloud yet (no signal, app closed too
@@ -1214,55 +1212,153 @@ async function pullFromCloud() {
       setTimeout(() => toast(`Cleaned up ${merged.removedDupes} duplicate log entr${merged.removedDupes === 1 ? 'y' : 'ies'}`), 600);
     }
 
-    // Everything else: if this device has changes the cloud hasn't got yet,
-    // keep this device's copy and send it up, rather than overwrite it.
-    // A device that has never downloaded the lists always takes the cloud
-    // copy (plus anything it made itself meanwhile — see withLocalExtras).
-    _firstLoad = !cloudLoaded();
-    _firstLoadAdded = false;
-    const keepLocal = !_firstLoad && (_localChangedSinceLoad || _hadUnsyncedAtStart);
-    if (keepLocal) {
-      scheduleSync();
-    } else {
-      if (s  && s.length)  { stockItems = withLocalExtras(unpack(s),  stockItems); save('farm_stock',    stockItems); }
-      if (p  && p.length)  { paddocks   = withLocalExtras(unpack(p),  paddocks);   save('farm_paddocks', paddocks); }
-      if (pl && pl.length) { plans      = withLocalExtras(unpack(pl), plans);      save('farm_plans',    plans); }
-      // Tables added after initial launch are pulled best-effort, since older
-      // Supabase setups may not have run the matching CREATE TABLE script yet.
-      // See SUPABASE TABLES note near the top of this file.
-      await pullOptionalTable('farm_varieties', v => { window.varieties = v; });
-      await pullOptionalTable('farm_blocks',    v => { window.blocks = v; });
-      await pullOptionalTable('farm_orders',    v => { window.orders = v; });
-      await pullOptionalTable('farm_tank_mixes', v => { window.tankMixes = v; });
-      await pullOptionalTable('farm_prices',    v => { window.prices = v; });
-      await pullSeasonNotes();
-      // The lists are now on this device, so it may upload them from here on
-      localStorage.setItem('farm_cloud_loaded', '1');
-      if (_firstLoad && _firstLoadAdded) scheduleSync();
-    }
-    _firstLoad = false;
-    setSyncStatus(keepLocal || merged.needsPush || _firstLoadAdded ? 'syncing' : 'ok');
+    // The lists (stock, paddocks, plans…) are merged item by item the same
+    // way: changes made on this device that haven't been sent yet are kept,
+    // everything else comes from the cloud. See mergeList().
+    const listResults = await Promise.all(LISTS.map(pullList));
+    const notesPending = await pullSeasonNotes();
+    // The lists are now on this device, so it may upload them from here on
+    localStorage.setItem('farm_cloud_loaded', '1');
+    const pending = merged.needsPush || notesPending || listResults.some(Boolean);
+    if (pending) scheduleSync();
+    setSyncStatus(pending ? 'syncing' : 'ok');
     window._lastPullAt = Date.now();
     renderHome(); renderLog(); renderStock(); renderPaddocks(); renderPlans(); renderTankMixSelects(); updateStats();
   } catch(err) {
-    _firstLoad = false;
     console.warn('Cloud pull failed (offline?):', err.message);
     setSyncStatus('offline');
   } finally {
     _pulling = false;
   }
 }
+var _pulling = false;
 
-// On a device's first download: the cloud copy, plus any items this device
-// made before the download finished (ones the cloud doesn't have by id).
-var _firstLoad = false, _firstLoadAdded = false, _pulling = false;
-function withLocalExtras(cloudList, localList) {
-  if (!_firstLoad || !Array.isArray(localList) || !localList.length) return cloudList;
-  const ids = new Set(cloudList.map(c => c.id).filter(id => id != null).map(String));
-  const extras = localList.filter(l => l.id == null || !ids.has(String(l.id)))
-                          .map(l => { const { _cid, ...rest } = l; return rest; });
-  if (extras.length) _firstLoadAdded = true;
-  return extras.length ? [...cloudList, ...extras] : cloudList;
+// ── Lists: one cloud row per item ────────────────────────────────────
+// Each stock item, paddock, plan, order etc. is its own cloud row, keyed by
+// `rid` (the item's id; paddocks have no id, so "n:" + lower-case name).
+// "farm_synced_<table>" remembers a fingerprint of each item as the cloud
+// last had it, so a push only sends items changed here and removes items
+// deleted here. Two people changing DIFFERENT items never overwrite each
+// other. (If both change the SAME item, the later save wins for that item.)
+// Optional tables may be missing from older Supabase setups — see
+// "Best-effort tables" above.
+var LISTS = [
+  { table: 'farm_stock',      get: () => stockItems,       set: v => { stockItems = v; },       core: true },
+  { table: 'farm_paddocks',   get: () => paddocks,         set: v => { paddocks = v; },         core: true },
+  { table: 'farm_plans',      get: () => plans,            set: v => { plans = v; },            core: true },
+  { table: 'farm_varieties',  get: () => window.varieties, set: v => { window.varieties = v; } },
+  { table: 'farm_blocks',     get: () => window.blocks,    set: v => { window.blocks = v; } },
+  { table: 'farm_orders',     get: () => window.orders,    set: v => { window.orders = v; } },
+  { table: 'farm_tank_mixes', get: () => window.tankMixes, set: v => { window.tankMixes = v; } },
+  { table: 'farm_prices',     get: () => window.prices,    set: v => { window.prices = v; } },
+];
+var _listNeedFull = new Set();   // tables whose cloud rows were written by an older app version
+function listRid(x) {
+  if (x.id != null && x.id !== '') return String(x.id);
+  if (x.name) return 'n:' + String(x.name).toLowerCase();
+  return 'h:' + entryHash(x);
+}
+function listSyncedKey(table) { return 'farm_synced_' + table; }
+function loadListSynced(table) { try { return JSON.parse(localStorage.getItem(listSyncedKey(table))); } catch (err) { return null; } }
+function saveListSynced(table, map) { localStorage.setItem(listSyncedKey(table), JSON.stringify(map)); }
+function listHashes(list) { const m = {}; (list || []).forEach(x => { m[listRid(x)] = entryHash(x); }); return m; }
+
+// Combines the cloud rows with this device's list. Returns true if this
+// device has something the cloud still needs.
+function mergeList(L, rows) {
+  const local = Array.isArray(L.get()) ? L.get() : [];
+  const oldStyle = rows.some(r => !r.rid);
+  const cloud = new Map();                       // rid -> item, oldest row first
+  rows.slice().sort((a, b) => a.id - b.id).forEach(r => {
+    const o = JSON.parse(r.data); delete o._cid;
+    cloud.set(r.rid || listRid(o), o);
+  });
+  const synced = oldStyle ? null : loadListSynced(L.table);
+  const changedHere = changedKeys().has(L.table);
+
+  // Cloud empty and nothing known about it: keep this device's list as it is
+  if (!rows.length && !synced) {
+    saveListSynced(L.table, {});
+    return local.length > 0 && changedHere;
+  }
+
+  const localBy = new Map(local.map(x => [listRid(x), x]));
+  const out = [];
+  let needsPush = oldStyle;
+  for (const [rid, c] of cloud) {
+    const loc = localBy.get(rid);
+    if (!loc) {
+      if (synced && rid in synced) { needsPush = true; continue; }    // deleted here, not sent yet
+      out.push(c); continue;                                           // new from another device
+    }
+    const editedHere = synced ? (rid in synced ? entryHash(loc) !== synced[rid] : changedHere) : changedHere;
+    if (editedHere && entryHash(loc) !== entryHash(c)) { out.push(loc); needsPush = true; }
+    else out.push(c);
+  }
+  for (const [rid, loc] of localBy) {
+    if (cloud.has(rid)) continue;
+    if (synced && rid in synced) {
+      // Deleted on another device — unless it was changed here since, then keep it
+      if (entryHash(loc) !== synced[rid]) { out.push(loc); needsPush = true; }
+      continue;
+    }
+    if (synced || changedHere) { out.push(loc); needsPush = true; }   // made here, not sent yet
+  }
+  L.set(out);
+  save(L.table, out);
+  if (oldStyle) _listNeedFull.add(L.table);
+  else saveListSynced(L.table, listHashes([...cloud.values()]));   // what the cloud holds right now
+  return needsPush;
+}
+
+async function pullList(L) {
+  try {
+    return mergeList(L, (await sbFetchAll(`${L.table}?user_id=eq.${USER_ID}`)) || []);
+  } catch (err) {
+    if (!L.core && isMissingTableError(err)) { saveListSynced(L.table, {}); return false; }
+    throw err;
+  }
+}
+
+function listRow(x) { const d = stripCid(x); return { user_id: USER_ID, rid: listRid(d), data: JSON.stringify(d), date: d.date || d.updated || today() }; }
+async function upsertListRows(table, list) {
+  const byRid = new Map(list.map(x => [listRid(x), x]));          // never the same item twice in one upload
+  const rows = [...byRid.values()];
+  for (let i = 0; i < rows.length; i += 500) {
+    await sbFetch(`${table}?on_conflict=user_id,rid`, {
+      method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
+      body: JSON.stringify(rows.slice(i, i + 500).map(listRow))
+    });
+  }
+}
+async function pushList(L) {
+  try {
+    const list = Array.isArray(L.get()) ? L.get() : [];
+    const current = listHashes(list);
+    const synced = loadListSynced(L.table);
+    if (!synced || _listNeedFull.has(L.table)) {
+      // Rows left by an older app version: send every item, then clear the old rows
+      if (!list.length && !changedKeys().has(L.table)) return;
+      await upsertListRows(L.table, list);
+      await sbFetch(`${L.table}?user_id=eq.${USER_ID}&rid=is.null`, { method: 'DELETE', prefer: 'return=minimal' });
+      _listNeedFull.delete(L.table);
+    } else {
+      const changed = list.filter(x => synced[listRid(x)] !== current[listRid(x)]);
+      const removed = Object.keys(synced).filter(rid => !(rid in current));
+      if (changed.length) await upsertListRows(L.table, changed);
+      for (let i = 0; i < removed.length; i += 100) {
+        const ids = removed.slice(i, i + 100).map(id => `"${String(id).replace(/"/g, '\\"')}"`).join(',');
+        await sbFetch(`${L.table}?user_id=eq.${USER_ID}&rid=in.(${encodeURIComponent(ids)})`, { method: 'DELETE', prefer: 'return=minimal' });
+      }
+    }
+    saveListSynced(L.table, current);
+  } catch (err) {
+    if (L.core) throw err;
+    if (!isMissingTableError(err)) {
+      console.error(`Push to ${L.table} failed:`, err.message);
+      window._lastSyncError = `${L.table}: ${err.message}`;
+    }
+  }
 }
 
 // True when a Supabase error just means "this table hasn't been created yet"
@@ -1276,18 +1372,20 @@ function isMissingTableError(err) {
 // Season notes are one object ({"T3::2026/27": "text", ...}), not an array of
 // records, so they get their own pull/push: the whole object is stored as a
 // single row in farm_season_notes.
+// Returns true if this device has notes the cloud still needs.
 async function pullSeasonNotes() {
   try {
     const rows = await sbFetchAll(`farm_season_notes?user_id=eq.${USER_ID}`);
     if (rows && rows.length) {
       const obj = JSON.parse(rows[rows.length - 1].data);   // newest row
       const cloudNotes = isPlainObj(obj.notes) ? obj.notes : {};
-      const localNotes = _firstLoad ? getSeasonNotes() : {};
-      const extra = Object.keys(localNotes).filter(k => !(k in cloudNotes) && localNotes[k]);
-      if (extra.length) _firstLoadAdded = true;
-      window.seasonNotes = { ...cloudNotes, ...Object.fromEntries(extra.map(k => [k, localNotes[k]])) };
+      // Notes written here and not sent yet win; the cloud's other notes are kept
+      const changedHere = changedKeys().has('farm_season_notes');
+      window.seasonNotes = changedHere ? { ...cloudNotes, ...getSeasonNotes() } : cloudNotes;
       save('farm_season_notes', window.seasonNotes);
+      return changedHere;
     }
+    return changedKeys().has('farm_season_notes');
   } catch(err) {
     if (!isMissingTableError(err)) {
       console.error('Pull from farm_season_notes failed:', err.message);
@@ -1306,26 +1404,6 @@ async function pushSeasonNotes() {
     if (!isMissingTableError(err)) {
       console.error('Push to farm_season_notes failed:', err.message);
       window._lastSyncError = `farm_season_notes: ${err.message}`;
-    }
-  }
-}
-
-// Shared helper for "best effort" tables — ones added after the original launch.
-// If the table doesn't exist yet in someone's Supabase project, this fails quietly
-// instead of breaking the whole sync, and the app keeps working from local storage.
-async function pullOptionalTable(table, assign) {
-  try {
-    const rows = await sbFetchAll(`${table}?user_id=eq.${USER_ID}`);
-    if (rows && rows.length) {
-      const unpacked = withLocalExtras(rows.map(r => ({ ...JSON.parse(r.data), _cid: r.id })), load(table));
-      assign(unpacked);
-      save(table, unpacked);
-    }
-  } catch(err) {
-    const isMissingTable = isMissingTableError(err);
-    if (!isMissingTable) {
-      console.error(`Pull from ${table} failed:`, err.message);
-      window._lastSyncError = `${table}: ${err.message}`;
     }
   }
 }
@@ -1421,27 +1499,18 @@ async function pushAllOnce() {
   try {
     // Log entries are merged by id, so they're always safe to send
     await pushEntries();
-    // The lists are sent whole and replace the cloud copy, so a device that
-    // hasn't downloaded them yet must not send them: download first, then
-    // that download sends anything made here meanwhile.
-    if (!cloudLoaded()) {
+    // A device must download the lists before it sends them (a new phone
+    // could otherwise send a half-empty copy): download first, and that
+    // download sends anything made here meanwhile.
+    if (!cloudLoaded() || LISTS.some(L => !loadListSynced(L.table) && !_listNeedFull.has(L.table))) {
       setSyncStatus('syncing');
       retrySyncLater();
       pullFromCloud();
       return;
     }
-    await Promise.all([
-      pushCoreTable('farm_stock',    stockItems),
-      pushCoreTable('farm_paddocks', paddocks),
-      pushCoreTable('farm_plans',    plans),
-    ]);
-    // Tables added after initial launch — same best-effort pattern as the pull side
     window._lastSyncError = null;
-    await pushOptionalTable('farm_varieties', window.varieties);
-    await pushOptionalTable('farm_blocks',    window.blocks);
-    await pushOptionalTable('farm_orders',    window.orders);
-    await pushOptionalTable('farm_tank_mixes', window.tankMixes);
-    await pushOptionalTable('farm_prices',    window.prices);
+    // Core lists throw on failure (sync error); optional ones note it and carry on
+    await Promise.all(LISTS.map(pushList));
     await pushSeasonNotes();
     if (window._lastSyncError) {
       console.error('Sync completed with errors:', window._lastSyncError);
@@ -1477,33 +1546,6 @@ document.addEventListener('visibilitychange', () => {
     pullFromCloud();
   }
 });
-
-// Core lists get the same rule as the others: an empty list only clears the
-// cloud copy if it was emptied on this device.
-async function pushCoreTable(table, arr) {
-  if (!arr.length && !changedKeys().has(table)) return;
-  await replaceTable(table, arr);
-}
-
-async function pushOptionalTable(table, arr) {
-  try {
-    if (!arr) arr = load(table);
-    // Nothing of this kind on this device: only clear the cloud copy if the
-    // list was emptied here (last item deleted), never just because this
-    // device hasn't downloaded it yet.
-    if (!arr.length && !changedKeys().has(table)) return;
-    await replaceTable(table, arr);
-  } catch(err) {
-    // Only swallow the specific "table doesn't exist" case (Postgres error 42P01,
-    // which Supabase returns as a 404 with that code in the body). Anything else
-    // is a real problem and should be visible, not hidden.
-    const isMissingTable = isMissingTableError(err);
-    if (!isMissingTable) {
-      console.error(`Push to ${table} failed:`, err.message);
-      window._lastSyncError = `${table}: ${err.message}`;
-    }
-  }
-}
 
 // ── Local storage ─────────────────────────────────────────────────
 const load = k => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch(e){ return []; } };
